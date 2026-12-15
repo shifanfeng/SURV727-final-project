@@ -1,0 +1,536 @@
+---
+title: "YouTube Comments on AI Risk"
+author: "Shifan Feng"
+date: "2026-12-01"
+output:
+  pdf_document:
+    number_sections: true
+    fig_caption: true
+  word_document:
+    fig_caption: true
+  html_document:
+    df_print: paged
+subtitle: Topics and Sentiment in Two Geoffrey Hinton Interviews
+fontsize: 11pt
+geometry: margin=0.85in
+header-includes:
+- \usepackage{float}
+- \floatplacement{figure}{H}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 6.5, fig.height = 4)
+
+library(tidyverse)
+library(lubridate)
+library(quanteda)
+library(seededlda)
+library(sentimentr)
+library(cld2)
+library(knitr)
+
+theme_set(theme_minimal(base_size = 11))
+video_colors <- c("2023 (60 Minutes)" = "#496C98", "2025 (Diary of a CEO)" = "#00776E")
+github_url <- "https://github.com/shifanfeng/surv727-final"
+fmt <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+```
+
+```{r collect-data, include=FALSE, eval=!file.exists("data/comments_raw.csv")}
+library(httr2)
+
+videos <- tibble(video_id = c("qrvK_KuIeJk", "giT0ytynSqg"),
+                 video    = c("2023 (60 Minutes)", "2025 (Diary of a CEO)"))
+
+perform_json <- function(req) {
+  resp <- req |>
+    req_user_agent("SURVMETH 727 student project") |>
+    req_retry(max_tries = 3) |>
+    req_error(is_error = function(resp) FALSE) |>
+    req_perform()
+  if (resp_status(resp) != 200) {
+    stop("YouTube API returned HTTP ", resp_status(resp), ":\n", resp_body_string(resp))
+  }
+  resp_body_json(resp, simplifyVector = FALSE)
+}
+
+# video metadata (1 quota unit)
+get_video_metadata <- function(video_ids) {
+  body <- request("https://www.googleapis.com/youtube/v3/videos") |>
+    req_url_query(part = "snippet,statistics",
+                  id = paste(video_ids, collapse = ","), key = api_key) |>
+    perform_json()
+  map_dfr(body$items, function(item) {
+    tibble(video_id      = item$id,
+           title         = item$snippet$title,
+           channel_title = item$snippet$channelTitle,
+           published_at  = ymd_hms(item$snippet$publishedAt),
+           view_count    = as.numeric(item$statistics$viewCount),
+           like_count    = as.numeric(item$statistics$likeCount),
+           comment_count = as.numeric(item$statistics$commentCount))
+  })
+}
+
+# all top-level comments
+get_all_comments <- function(video_id) {
+  pages <- list()
+  page_token <- NULL
+  repeat {
+    req <- request("https://www.googleapis.com/youtube/v3/commentThreads") |>
+      req_url_query(part = "snippet", videoId = video_id, maxResults = 100,
+                    order = "time", textFormat = "plainText", key = api_key)
+    if (!is.null(page_token)) req <- req |> req_url_query(pageToken = page_token)
+    body <- perform_json(req)
+    pages[[length(pages) + 1]] <- map_dfr(body$items, function(item) {
+      cmt <- item$snippet$topLevelComment$snippet
+      tibble(comment_id   = item$snippet$topLevelComment$id,
+             video_id     = video_id,
+             text         = cmt$textDisplay,
+             like_count   = cmt$likeCount,
+             reply_count  = item$snippet$totalReplyCount,
+             published_at = ymd_hms(cmt$publishedAt))
+    })
+    page_token <- body$nextPageToken
+    if (is.null(page_token)) break
+    Sys.sleep(0.1)
+  }
+  bind_rows(pages)
+}
+
+if (file.exists("data/comments_raw.csv")) {
+  message("data/comments_raw.csv already exists, so no new data are collected.")
+} else {
+  if (!nzchar(Sys.getenv("YOUTUBE_API_KEY")) && file.exists(".Renviron")) readRenviron(".Renviron")
+  api_key <- Sys.getenv("YOUTUBE_API_KEY")
+  if (!nzchar(api_key)) {
+    stop("YOUTUBE_API_KEY is missing. The working directory is ", getwd(),
+         "; it should be the folder with final_report.Rmd and .Renviron.")
+  }
+  dir.create("data", showWarnings = FALSE)
+  get_video_metadata(videos$video_id) |>
+    left_join(videos, by = "video_id") |>
+    mutate(collected_on = Sys.Date()) |>
+    write_csv("data/video_metadata.csv")
+  map_dfr(videos$video_id, get_all_comments) |>
+    left_join(videos, by = "video_id") |>
+    write_csv("data/comments_raw.csv")
+}
+```
+
+```{r load-data, include=FALSE}
+metadata     <- read_csv("data/video_metadata.csv", show_col_types = FALSE)
+comments_raw <- read_csv("data/comments_raw.csv",  show_col_types = FALSE,
+                         col_types = cols(comment_id = col_character(),
+                                          text = col_character()))
+```
+
+**SURVMETH 727 Final Project**\
+[GitHub repository](`r github_url`)
+
+# Introduction
+
+Geoffrey Hinton discussed AI risks in interviews on *60 Minutes* in 2023 and *The Diary of a CEO* in 2025. YouTube comments provide a record of what some viewers chose to discuss in response. A shared interviewee gives the comparison a common subject, while the two comment sections reflect different programs and audiences.
+
+I ask whether the topics and sentiment of top-level comments differed between the two videos during their first six months online. My first aim is to compare the prevalence of recurring topics. My second aim is to compare the tone of the comments and explore how sentiment relates to likes and replies.
+
+# Data
+
+## Data collection
+
+I collected a snapshot on November 4, 2026, with the YouTube Data API v3 using `httr2`. I used `videos.list` for upload metadata and `commentThreads.list` for top-level comments. The collection loop requested up to 100 threads per page until the API returned no next-page token. Table 1 distinguishes the platform comment count, which includes replies, from the top-level comments retrieved.
+
+```{r metadata-table}
+meta_tab <- metadata %>%
+  left_join(count(comments_raw, video_id, name = "top_level"), by = "video_id") %>%
+  transmute(Video = video,
+            Channel = channel_title,
+            Published = as.Date(published_at),
+            `Views (millions)` = sprintf("%.1f", view_count / 1e6),
+            `Comments (incl. replies)` = fmt(comment_count),
+            `Top-level comments collected` = fmt(top_level))
+kable(meta_tab, caption = "The two Geoffrey Hinton interviews used in this project.")
+```
+
+
+
+## Unit of analysis and variables
+
+Each observation is a top-level comment with an ID, video identifier, text, posting timestamp, like count and reply count. I joined comments to video metadata by the video label and combined the two sets in a single table.
+
+## Inclusion and exclusion criteria
+
+```{r cleaning}
+release <- metadata %>% select(video, release = published_at)
+
+# Step 1: keep comments posted within six months of each video's release.
+step1 <- comments_raw %>%
+  left_join(release, by = "video") %>%
+  filter(published_at <= release %m+% months(6))
+
+# Step 2: remove duplicate texts within a video.
+step2 <- step1 %>% distinct(video, text, .keep_all = TRUE)
+
+# Step 3: remove links and keep English comments only.
+step3 <- step2 %>%
+  mutate(text_clean = str_remove_all(text, "http\\S+|www\\.\\S+"),
+         text_clean = str_squish(text_clean),
+         lang = cld2::detect_language(text_clean)) %>%
+  filter(!is.na(lang), lang == "en")
+
+# Step 4: keep comments with at least five words.
+step4 <- step3 %>%
+  mutate(n_words = str_count(text_clean, "\\S+")) %>%
+  filter(n_words >= 5)
+
+# Step 5: balance the two videos
+n_2023 <- sum(step4$video == "2023 (60 Minutes)")
+set.seed(727)
+analysis <- step4 %>%
+  group_by(video) %>%
+  slice_sample(n = n_2023) %>%
+  ungroup()
+
+flow <- tibble(
+  step = c("Top-level comments collected",
+           "Posted within 6 months of release",
+           "Duplicates removed",
+           "English, links removed",
+           "At least 5 words",
+           "Balanced sample (analysis data)"),
+  data = list(comments_raw, step1, step2, step3, step4, analysis)
+) %>%
+  mutate(step = factor(step, levels = step),
+         counts = map(data, ~ count(.x, video))) %>%
+  select(-data) %>%
+  unnest(counts)
+```
+
+```{r flowchart, fig.height=3.5, fig.cap="Inclusion and exclusion of comments. Numbers are comments remaining after each step."}
+flow_plot <- flow %>%
+  mutate(y = as.numeric(step),
+         x = ifelse(video == "2023 (60 Minutes)", 1, 2),
+         label = paste0(step, "\nn = ", fmt(n)))
+
+ggplot(flow_plot, aes(x, -y)) +
+  geom_segment(data = filter(flow_plot, y < max(y)),
+               aes(xend = x, yend = -y - 0.62),
+               arrow = arrow(length = unit(0.15, "cm")), colour = "grey40") +
+  geom_label(aes(label = label, fill = video), colour = "white",
+             size = 3, label.size = 0, lineheight = 0.9) +
+  scale_fill_manual(values = video_colors) +
+  scale_x_continuous(limits = c(0.4, 2.6), breaks = 1:2,
+                     labels = names(video_colors), position = "top") +
+  labs(x = NULL, y = NULL) +
+  theme_void() +
+  theme(legend.position = "none",
+        axis.text.x.top = element_text(face = "bold", size = 11))
+```
+
+## Descriptive statistics
+
+```{r descriptives}
+desc <- analysis %>%
+  group_by(Video = video) %>%
+  summarise(Comments = fmt(n()),
+            `Median words` = median(n_words),
+            `Mean likes` = round(mean(like_count), 1),
+            `Median likes` = median(like_count),
+            `Mean replies` = round(mean(reply_count), 2),
+            `% with a reply` = round(100 * mean(reply_count > 0), 1))
+kable(desc, caption = "Descriptive statistics of the analysis data set.")
+```
+
+The median comment contained 18 words in 2023 and 24 in 2025. The median like count was zero in both sets. At collection, 14.1% of sampled 2023 comments and 7.0% of sampled 2025 comments had received a reply.
+
+# Methods
+
+**Topic modeling.** I used `quanteda` to normalize quotation marks and case, tokenize the text, and remove non-letter tokens, stop words, common filler and shared interview terms such as *AI* and *Hinton*. I retained terms used in at least five comments. I fit a pooled latent Dirichlet allocation (LDA) model with `seededlda` so both videos were compared against the same topics. I examined perplexity and divergence for 2 to 15 topics and reviewed the interpretability of neighboring solutions. I assigned each comment to its highest-probability topic and compared the resulting shares with a chi-square test. Comments with no retained terms were excluded from this aim only.
+
+**Sentiment and engagement.** I scored cleaned comment text with `sentimentr`, which accounts for nearby modifiers such as negation. Scores below -0.05 were negative, scores above 0.05 were positive, and the rest were neutral. I compared scores using a Wilcoxon rank-sum test and categories using a chi-square test. Within each video, I used Spearman correlations to describe associations with likes and replies because engagement counts were skewed.
+
+```{r preprocessing}
+# (1) words from the videos themselves, (2) filler words not in the stop-word list
+custom_stop <- c("hinton", "geoffrey", "geoff", "dr", "mr", "steven", "stephen",
+                 "video", "interview", "ai", "a.i",
+                 "just", "like", "can", "will", "one", "also", "really", "get",
+                 "even", "much", "said", "say", "know", "think", "going", "us",
+                 "thing", "things", "would", "could")
+
+# straight quotes so "it's"/"don't" match the stop-word list
+analysis <- analysis %>%
+  mutate(text_tok = text_clean %>%
+           str_replace_all("[\u2018\u2019\u02bc`]", "'") %>%
+           str_replace_all("[\u201c\u201d]", '"'))
+
+corp <- corpus(analysis, text_field = "text_tok", docid_field = "comment_id")
+toks <- tokens(corp, remove_punct = TRUE, remove_numbers = TRUE,
+               remove_symbols = TRUE, remove_url = TRUE) %>%
+  tokens_tolower() %>%
+  tokens_remove(c(stopwords("en"), custom_stop)) %>%
+  tokens_keep("^[a-z][a-z']+$", valuetype = "regex")   # letters only: drops emoji
+
+dfmat <- dfm(toks) %>% dfm_trim(min_docfreq = 5)
+dfmat <- dfm_subset(dfmat, ntoken(dfmat) > 0)
+```
+
+# Results
+
+## Most frequent words
+
+```{r top-words, fig.height=3.7, fig.cap="The 15 most frequent words in each video's comments (after preprocessing)."}
+top_words <- map_dfr(names(video_colors), function(v) {
+  f <- topfeatures(dfm_subset(dfmat, video == v), 15)
+  tibble(video = v, word = names(f), n = as.numeric(f))
+})
+top_words_plot <- top_words %>%
+  group_by(video) %>% mutate(share = n / sum(n)) %>% ungroup()
+
+ggplot(top_words_plot, aes(n, tidytext::reorder_within(word, n, video), fill = video)) +
+  geom_col(show.legend = FALSE) +
+  tidytext::scale_y_reordered() +
+  facet_wrap(~ video, scales = "free_y") +
+  scale_fill_manual(values = video_colors) +
+  labs(x = "Number of times used", y = NULL)
+
+only_2023 <- setdiff(top_words$word[top_words$video == names(video_colors)[1]],
+                     top_words$word[top_words$video == names(video_colors)[2]])
+only_2025 <- setdiff(top_words$word[top_words$video == names(video_colors)[2]],
+                     top_words$word[top_words$video == names(video_colors)[1]])
+```
+
+Figure 2 shows the most frequent words. Words that are in the 2023 top 15 but not in the 2025 top 15 are: *`r paste(only_2023, collapse = ", ")`*. Words that are only in the 2025 top 15 are: *`r paste(only_2025, collapse = ", ")`*.
+
+## Topic model
+
+```{r choose-k, fig.height=2.8, fig.cap="Perplexity and divergence of LDA models with 2 to 15 topics. The dashed line marks the chosen k."}
+k_values <- 2:15
+k_results <- map_dfr(k_values, function(k) {
+  set.seed(727)
+  m <- textmodel_lda(dfmat, k = k, max_iter = 1000, verbose = FALSE)
+  tibble(k = k, perplexity = perplexity(m), divergence = divergence(m))
+})
+
+# Elbow rule: divergence keeps rising with k, so choose the smallest k after
+# which adding one more topic raises divergence by less than 0.025.
+gain <- diff(k_results$divergence)
+k_best <- k_results$k[which(gain < 0.025)[1]]
+
+k_results %>%
+  pivot_longer(-k) %>%
+  ggplot(aes(k, value)) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = k_best, linetype = "dashed", colour = "grey50") +
+  facet_wrap(~ name, scales = "free_y") +
+  scale_x_continuous(breaks = k_values) +
+  labs(x = "Number of topics (k)", y = NULL)
+```
+
+Perplexity fell and divergence rose as the number of topics increased (Figure 3). I selected the first point where adding a topic improved divergence by less than 0.025, yielding six topics. I inspected solutions with five to eight topics. With five, jobs and reactions to the speakers were less distinct. Additional topics in larger models were harder to interpret. I labeled topics from their high-weight terms and example comments. This was an exploratory check on interpretability.
+
+```{r final-lda}
+set.seed(727)
+lda <- textmodel_lda(dfmat, k = k_best, max_iter = 2000, verbose = FALSE)
+
+top_terms <- terms(lda, 10)
+
+# Labels chosen by reading the top words
+label_key <- c(musk = "Speaker, host & Musk", jobs = "Jobs & money",
+               god = "God & the end of humanity",
+               consciousness = "How AI works & consciousness",
+               humanity = "Humans vs. intelligent machines",
+               use = "Using AI & its dangers")
+auto_labels <- apply(top_terms[1:3, , drop = FALSE], 2, paste, collapse = ", ")
+topic_labels <- auto_labels
+for (w in names(label_key)) {
+  hit <- which(apply(top_terms, 2, function(x) w %in% x) & topic_labels == auto_labels)
+  if (length(hit) >= 1) topic_labels[hit[1]] <- label_key[[w]]
+}
+if (any(duplicated(topic_labels))) topic_labels <- auto_labels
+topic_labels <- paste0("T", seq_len(k_best), ": ", topic_labels)
+
+doc_topics <- tibble(comment_id = docnames(dfmat),
+                     video = docvars(dfmat, "video"),
+                     topic = factor(topic_labels[max.col(lda$theta, ties.method = "first")],
+                                    levels = topic_labels))
+
+top_terms_tab <- as_tibble(t(top_terms), .name_repair = "minimal") %>%
+  setNames(paste0("w", seq_len(nrow(top_terms)))) %>%
+  mutate(Topic = topic_labels, .before = 1) %>%
+  unite("Top 10 words", -Topic, sep = ", ")
+topic_results <- doc_topics %>%
+  count(video, topic) %>% group_by(video) %>%
+  mutate(share = sprintf("%.1f", 100 * n / sum(n))) %>%
+  ungroup() %>% select(-n) %>%
+  mutate(video = paste0(substr(video, 1, 4), " (%)")) %>%
+  pivot_wider(names_from = video, values_from = share)
+terms_brief <- apply(top_terms[1:4, , drop = FALSE], 2, paste, collapse = ", ")
+topic_results <- topic_results %>%
+  mutate(topic = as.character(topic), `Leading terms` = terms_brief[match(topic, topic_labels)]) %>%
+  rename(Topic = topic)
+kable(topic_results, caption = "Dominant topic shares and four leading terms by topic.")
+```
+
+Table 3 summarizes the six topics. The topic model retained `r fmt(nrow(doc_topics))` comments. Sentiment used all `r fmt(nrow(analysis))` balanced comments.
+
+```{r topic-share, fig.height=3.4, fig.cap="Share of comments whose most likely topic is each topic, by video."}
+topic_share <- doc_topics %>%
+  count(video, topic) %>%
+  group_by(video) %>% mutate(share = n / sum(n)) %>% ungroup()
+
+topic_chisq <- chisq.test(table(doc_topics$video, doc_topics$topic))
+
+topic_diff <- topic_share %>%
+  select(video, topic, share) %>%
+  pivot_wider(names_from = video, values_from = share) %>%
+  mutate(diff = .data[[names(video_colors)[2]]] - .data[[names(video_colors)[1]]])
+up_topic   <- topic_diff$topic[which.max(topic_diff$diff)]
+down_topic <- topic_diff$topic[which.min(topic_diff$diff)]
+
+ggplot(topic_share, aes(share, fct_rev(topic), fill = video)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = video_colors) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "Share of comments", y = NULL, fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+Figure 4 compares topic shares between the videos. The distribution of topics `r ifelse(topic_chisq$p.value < 0.05, "differs significantly", "does not differ significantly")` between the two videos (chi-square = `r round(topic_chisq$statistic, 1)`, df = `r topic_chisq$parameter`, p `r ifelse(topic_chisq$p.value < 0.001, "< 0.001", paste("=", round(topic_chisq$p.value, 3)))`). The topic that grew the most from 2023 to 2025 is **`r up_topic`** (`r round(100 * max(topic_diff$diff), 1)` percentage points), and the topic that shrank the most is **`r down_topic`** (`r round(100 * min(topic_diff$diff), 1)` percentage points).
+
+```{r topic-groups}
+share_of <- function(v, t) topic_share$share[topic_share$video == v & str_detect(topic_share$topic, fixed(t))]
+pct <- function(x) paste0(round(100 * x), "%")
+v23 <- names(video_colors)[1]; v25 <- names(video_colors)[2]
+abstract_23 <- sum(sapply(c("God", "consciousness", "intelligent machines"), share_of, v = v23))
+abstract_25 <- sum(sapply(c("God", "consciousness", "intelligent machines"), share_of, v = v25))
+```
+
+Jobs and money accounted for `r pct(share_of(v23, "Jobs"))` of modeled 2023 comments and `r pct(share_of(v25, "Jobs"))` of modeled 2025 comments. Reactions to the speaker, host and Musk also occupied a larger share in the 2025 video. The three topics covering religion and humanity’s future, AI consciousness, and humans versus intelligent machines together accounted for `r pct(abstract_23)` of 2023 comments and `r pct(abstract_25)` of 2025 comments.
+
+## Sentiment
+
+```{r sentiment}
+sent <- sentiment_by(get_sentences(analysis$text_clean))
+analysis <- analysis %>%
+  mutate(sentiment = sent$ave_sentiment,
+         sent_cat = case_when(sentiment >  0.05 ~ "Positive",
+                              sentiment < -0.05 ~ "Negative",
+                              TRUE              ~ "Neutral"),
+         sent_cat = factor(sent_cat, levels = c("Negative", "Neutral", "Positive")))
+
+sent_wilcox <- wilcox.test(sentiment ~ video, data = analysis)
+sent_chisq  <- chisq.test(table(analysis$video, analysis$sent_cat))
+
+sent_summary <- analysis %>%
+  group_by(Video = video) %>%
+  summarise(`Mean score` = round(mean(sentiment), 3),
+            `Median score` = round(median(sentiment), 3),
+            `% negative` = round(100 * mean(sent_cat == "Negative"), 1),
+            `% neutral`  = round(100 * mean(sent_cat == "Neutral"), 1),
+            `% positive` = round(100 * mean(sent_cat == "Positive"), 1))
+kable(sent_summary, caption = "Sentiment of comments by video.")
+```
+
+```{r sentiment-plots, fig.height=3.5, fig.cap="Sentiment categories by video (left) and by topic and video (right)."}
+sent_colors <- c(Negative = "#d95f02", Neutral = "grey70", Positive = "#1b9e77")
+
+p_video <- analysis %>%
+  count(video, sent_cat) %>%
+  group_by(video) %>% mutate(share = n / sum(n)) %>% ungroup() %>%
+  ggplot(aes(str_wrap(video, 10), share, fill = sent_cat)) +
+  geom_col() +
+  scale_fill_manual(values = sent_colors) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Share of comments", fill = NULL)
+
+p_topic <- doc_topics %>%
+  left_join(select(analysis, comment_id, sent_cat), by = "comment_id") %>%
+  mutate(video = ifelse(str_starts(video, "2023"), "2023", "2025")) %>%
+  count(topic, video, sent_cat) %>%
+  group_by(topic, video) %>% mutate(share = n / sum(n)) %>% ungroup() %>%
+  ggplot(aes(share, video, fill = sent_cat)) +
+  geom_col() +
+  facet_wrap(~ topic, ncol = 1, strip.position = "left") +
+  scale_fill_manual(values = sent_colors) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "Share of comments", y = NULL, fill = NULL) +
+  theme(strip.text.y.left = element_text(angle = 0, hjust = 1, size = 7),
+        axis.text.y = element_text(size = 7))
+
+patchwork_ok <- requireNamespace("patchwork", quietly = TRUE)
+if (patchwork_ok) {
+  print(patchwork::wrap_plots(p_video, p_topic, widths = c(1, 2.2), guides = "collect") &
+          theme(legend.position = "bottom"))
+} else {
+  print(p_video); print(p_topic)
+}
+```
+
+Table 4 and Figure 5 summarise sentiment. The average sentiment score is `r round(mean(analysis$sentiment[analysis$video == names(video_colors)[1]]), 3)` for the 2023 video and `r round(mean(analysis$sentiment[analysis$video == names(video_colors)[2]]), 3)` for the 2025 video. The difference in sentiment scores is `r ifelse(sent_wilcox$p.value < 0.05, "statistically significant", "not statistically significant")` (Wilcoxon rank-sum test, p `r ifelse(sent_wilcox$p.value < 0.001, "< 0.001", paste("=", round(sent_wilcox$p.value, 3)))`), and the distribution of negative, neutral and positive comments `r ifelse(sent_chisq$p.value < 0.05, "differs", "does not differ significantly")` between the videos (chi-square = `r round(sent_chisq$statistic, 1)`, p `r ifelse(sent_chisq$p.value < 0.001, "< 0.001", paste("=", round(sent_chisq$p.value, 3)))`).
+
+```{r sent-by-topic}
+sent_topic <- doc_topics %>%
+  left_join(select(analysis, comment_id, sentiment, sent_cat), by = "comment_id") %>%
+  group_by(topic) %>%
+  summarise(mean = mean(sentiment), neg = mean(sent_cat == "Negative")) %>%
+  arrange(desc(neg))
+```
+
+About 31% of comments in each sample were negative. Negativity varied across modeled topics (Figure 5). Pooled across videos, jobs and money had the highest negative share (38%), while AI and consciousness had the lowest (23%).
+
+## Sentiment and engagement
+
+```{r engagement}
+spearman <- function(x, y) {
+  ct <- suppressWarnings(cor.test(x, y, method = "spearman", exact = FALSE))
+  c(rho = unname(ct$estimate), p = ct$p.value)
+}
+eng_tab <- analysis %>%
+  group_by(Video = video) %>%
+  summarise(likes = list(spearman(sentiment, like_count)),
+            replies = list(spearman(sentiment, reply_count))) %>%
+  mutate(`rho (likes)`   = map_dbl(likes, "rho"),
+         `p (likes)`     = map_dbl(likes, "p"),
+         `rho (replies)` = map_dbl(replies, "rho"),
+         `p (replies)`   = map_dbl(replies, "p")) %>%
+  select(-likes, -replies) %>%
+  mutate(across(starts_with("rho"), ~ round(.x, 3)),
+         across(starts_with("p ("), ~ ifelse(.x < 0.001, "< 0.001", sprintf("%.3f", .x))))
+kable(eng_tab, caption = "Spearman correlations between comment sentiment and engagement.")
+```
+
+```{r scatter, fig.height=3.6, fig.cap="Comment sentiment versus number of likes (log scale). Lines are linear fits."}
+ggplot(analysis, aes(sentiment, like_count + 1, colour = video)) +
+  geom_jitter(alpha = 0.25, size = 0.8, height = 0.05) +
+  geom_smooth(method = "lm", se = TRUE, colour = "black", linewidth = 0.6) +
+  scale_y_log10(labels = scales::comma) +
+  scale_colour_manual(values = video_colors) +
+  facet_wrap(~ video) +
+  coord_cartesian(xlim = quantile(analysis$sentiment, c(0.005, 0.995))) +
+  labs(x = "Sentiment score (sentimentr)", y = "Likes + 1 (log scale)") +
+  theme(legend.position = "none")
+```
+
+Table 5 and Figure 6 show the relationship between sentiment and engagement. All correlations are small in size (|rho| at most `r round(max(abs(c(eng_tab[["rho (likes)"]], eng_tab[["rho (replies)"]]))), 2)`), so the sentiment of a comment is at most weakly related to how many likes or replies it gets.
+
+# Discussion
+
+The 2025 *Diary of a CEO* comments devoted a larger share to jobs and money and a smaller share to philosophical topics than the 2023 *60 Minutes* comments. The sentiment comparisons showed little evidence of a difference in overall tone. Engagement had weak associations with sentiment in both samples, with absolute correlations below 0.12. Looking at topics and tone together clarifies how two comment sections can emphasize different concerns while expressing similar levels of negativity.
+
+With one interview per year, the comparison cannot separate timing from the effects of channel, interview format, audience and prompts. Commenters self-select and may contribute multiple comments. The API snapshot excludes comments removed before collection, and 2023 comments had more time to accumulate engagement or disappear. English and length filters further narrow the population described. The topic labels reflect modeling choices and manual interpretation. The sentiment dictionary measures the polarity of language in the comment as a whole and may misread sarcasm or miss attitudes directed specifically at AI. I interpret the tests as exploratory comparisons of these samples. A follow-up could compare several similarly formatted videos per year and manually assess a sample of sentiment scores.
+
+# References
+
+- Benoit, K., et al. (2018). quanteda: An R package for the quantitative analysis of textual data. *Journal of Open Source Software*, 3(30), 774.
+- Rinker, T. W. (2021). *sentimentr: Calculate Text Polarity Sentiment*. R package.
+- Watanabe, K. (2023). *seededlda: Seeded Sequential LDA for Topic Modeling*. R package.
+- YouTube Data API v3. Google for Developers. https://developers.google.com/youtube/v3
+- *60 Minutes* (2023) and *The Diary of a CEO* (2025). [2023 interview](https://www.youtube.com/watch?v=qrvK_KuIeJk) and [2025 interview](https://www.youtube.com/watch?v=giT0ytynSqg).
+
+```{r save-results}
+# Save the objects used by the presentation (final_presentation.Rmd).
+dir.create("output", showWarnings = FALSE)
+save(analysis, doc_topics, flow, metadata, k_best, k_results, top_terms_tab,
+     topic_share, topic_chisq, sent_summary, sent_wilcox, eng_tab, video_colors,
+     n_2023, up_topic, down_topic, top_words,
+     file = "output/results.RData")
+```
