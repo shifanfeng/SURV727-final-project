@@ -32,7 +32,7 @@ library(knitr)
 
 theme_set(theme_minimal(base_size = 11))
 video_colors <- c("2023 (60 Minutes)" = "#496C98", "2025 (Diary of a CEO)" = "#00776E")
-github_url <- "https://github.com/shifanfeng/surv727-final"
+github_url <- "https://github.com/shifanfeng/SURV727-final-project"
 fmt <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
 ```
 
@@ -129,6 +129,8 @@ comments_raw <- read_csv("data/comments_raw.csv",  show_col_types = FALSE,
 
 # Introduction
 
+Public attention to the risks of artificial intelligence grew quickly after ChatGPT was released in late 2022. In 2023, Geoffrey Hinton, one of the researchers behind modern neural networks, left Google so that he could speak openly about these risks. By 2025, generative AI tools were used in many workplaces, and public concern may have shifted from abstract questions about intelligent machines to more immediate effects on people's lives. Understanding what ordinary viewers discuss when they hear these warnings can show which concerns resonate with the public, which surveys with fixed questions may miss.
+
 Geoffrey Hinton discussed AI risks in interviews on *60 Minutes* in 2023 and *The Diary of a CEO* in 2025. YouTube comments provide a record of what some viewers chose to discuss in response. A shared interviewee gives the comparison a common subject, while the two comment sections reflect different programs and audiences.
 
 I ask whether the topics and sentiment of top-level comments differed between the two videos during their first six months online. My first aim is to compare the prevalence of recurring topics. My second aim is to compare the tone of the comments and explore how sentiment relates to likes and replies.
@@ -204,6 +206,8 @@ flow <- tibble(
   select(-data) %>%
   unnest(counts)
 ```
+
+Figure 1 shows the number of comments remaining after each step. First, I kept comments posted within six months of each video's release. Without this window, the 2023 sample would include comments written in 2024 and 2025, and both samples would no longer describe the initial reaction to each interview. Second, I removed exact duplicate texts within a video, which are usually spam or copy-pasted messages that would give one message extra weight. Third, I removed links and kept only comments that `cld2` detected as English, because the stop-word list and the `sentimentr` dictionary are designed for English. Fourth, I kept comments with at least five words, because very short comments such as "Great interview" contain too few terms to inform a topic model. Finally, because the 2025 video had about `r round(sum(step4$video != "2023 (60 Minutes)") / n_2023)` times as many eligible comments, I randomly sampled (seed = 727) `r fmt(n_2023)` comments from the 2025 video to match the 2023 sample, so that one video would not dominate the pooled topic model. The analysis data set contains `r fmt(nrow(analysis))` comments.
 
 ```{r flowchart, fig.height=3.5, fig.cap="Inclusion and exclusion of comments. Numbers are comments remaining after each step."}
 flow_plot <- flow %>%
@@ -524,7 +528,8 @@ With one interview per year, the comparison cannot separate timing from the effe
 - Rinker, T. W. (2021). *sentimentr: Calculate Text Polarity Sentiment*. R package.
 - Watanabe, K. (2023). *seededlda: Seeded Sequential LDA for Topic Modeling*. R package.
 - YouTube Data API v3. Google for Developers. https://developers.google.com/youtube/v3
-- *60 Minutes* (2023) and *The Diary of a CEO* (2025). [2023 interview](https://www.youtube.com/watch?v=qrvK_KuIeJk) and [2025 interview](https://www.youtube.com/watch?v=giT0ytynSqg).
+- 60 Minutes. (2023, October 9). *"Godfather of AI" Geoffrey Hinton: The 60 Minutes Interview* [Video]. YouTube. https://www.youtube.com/watch?v=qrvK_KuIeJk
+- The Diary Of A CEO. (2025, June 16). *Godfather of AI: They Keep Silencing Me But I'm Trying to Warn Them!* [Video]. YouTube. https://www.youtube.com/watch?v=giT0ytynSqg
 
 ```{r save-results}
 # Save the objects used by the presentation (final_presentation.Rmd).
